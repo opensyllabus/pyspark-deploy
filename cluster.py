@@ -9,6 +9,7 @@ import shlex
 import time
 import webbrowser
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Optional, Iterator, TextIO
 from pathlib import Path
@@ -715,10 +716,107 @@ def update():
 
 
 @app.command()
-def login():
-    """SSH into the master node.
+def login(
+    worker: Optional[int] = typer.Argument(
+        None,
+        help='Index of the worker to log into (default: the master).',
+    ),
+    list_workers: bool = typer.Option(
+        False, '--list', help='List the workers and exit.',
+    ),
+):
+    """SSH into the master node, or into a worker by index.
     """
-    subprocess.run(['ssh', f'ubuntu@{read_master_dns()}'])
+    if list_workers or worker is not None:
+        workers = read_worker_dns(STATE_PATH)
+
+        if list_workers:
+            for i, host in enumerate(workers):
+                typer.echo(f'{i}\t{host}')
+            return
+
+        if not 0 <= worker < len(workers):
+            logger.error(
+                f'No worker {worker}: there are {len(workers)} '
+                '(see `./cluster.sh login --list`).'
+            )
+            raise typer.Exit(1)
+
+        host = workers[worker]
+    else:
+        host = read_master_dns()
+
+    subprocess.run(['ssh', f'ubuntu@{host}'])
+
+
+GPU_QUERY = (
+    'nvidia-smi --query-gpu=index,name,utilization.gpu,utilization.memory,'
+    'memory.used,memory.total,power.draw,power.limit --format=csv,noheader'
+)
+
+
+@app.command()
+def gpu(
+    interval: float = typer.Option(
+        2.0, '--interval', '-n', help='Seconds between samples.',
+    ),
+    samples: int = typer.Option(
+        5, '--samples', '-s', help='Number of samples to take.',
+    ),
+):
+    """Sample GPU utilization on every running worker with `nvidia-smi` and
+    print the per-GPU average, to check whether a job keeps the GPUs busy.
+    """
+    workers = read_worker_dns(STATE_PATH)
+    if not workers:
+        logger.error('No workers found in the Terraform state.')
+        raise typer.Exit(1)
+
+    cluster = Cluster.from_tfstate()
+
+    def sample(host: str) -> tuple[str, list[list[list[str]]] | str]:
+        try:
+            with cluster.ssh_client(host=host, retry_timeout=30) as client:
+                command = (
+                    f'for i in $(seq {samples}); do {GPU_QUERY};'
+                    f' if [ $i -lt {samples} ]; then sleep {interval}; fi; done'
+                )
+                _, stdout, stderr = client.exec_command(command)
+                out = stdout.read().decode()
+                if stdout.channel.recv_exit_status():
+                    err = stderr.read().decode().strip()
+                    return host, err or out.strip() or 'failed'
+        except (OSError, paramiko.SSHException) as e:
+            return host, repr(e)
+
+        return host, [
+            [c.strip() for c in line.split(',')]
+            for line in out.splitlines() if line.strip()
+        ]
+
+    def num(value: str) -> float:
+        return float(value.split()[0])
+
+    with ThreadPoolExecutor(len(workers)) as pool:
+        results = list(pool.map(sample, workers))
+
+    for host, rows in results:
+        if isinstance(rows, str):
+            logger.warning(f'{host}: {rows}')
+            continue
+
+        by_gpu: dict[str, list[list[str]]] = {}
+        for row in rows:
+            by_gpu.setdefault(row[0], []).append(row)
+
+        for idx, gpu_rows in by_gpu.items():
+            avg = lambda col: sum(num(r[col]) for r in gpu_rows) / len(gpu_rows)
+            typer.echo(
+                f'{host} gpu{idx} {gpu_rows[0][1]}: '
+                f'util {avg(2):.0f}%  mem-bw {avg(3):.0f}%  '
+                f'mem {avg(4):.0f}/{num(gpu_rows[0][5]):.0f} MiB  '
+                f'power {avg(6):.0f}/{num(gpu_rows[0][7]):.0f} W'
+            )
 
 
 @app.command()

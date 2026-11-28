@@ -88,9 +88,13 @@ Destroy the cluster. This cancels the spot requests and tells AWS to terminate t
 
 Delete the leftover security groups and network interfaces from destroyed clusters. Anything still in use is skipped, so it's safe to run any time.
 
-### `./cluster.sh login`
+### `./cluster.sh login [worker]`
  
-SSH into the master node.
+SSH into the master node, or into a worker by index. `./cluster.sh login --list` prints the workers and their indices.
+
+### `./cluster.sh gpu [--samples 5] [--interval 2]`
+
+Sample `nvidia-smi` on every running worker and print each GPU's average utilization, memory and power draw, to check whether a running job keeps the GPUs busy. Utilization well below 100%, or power far under the limit, means the GPU is starving.
 
 ### `./cluster.sh admin`
  
