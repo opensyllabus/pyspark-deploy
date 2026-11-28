@@ -715,36 +715,36 @@ def update():
     logger.info('Cluster updated 🚀')
 
 
+@app.command(name='list')
+def list_workers():
+    """List the workers and their indices, for `login`.
+    """
+    for i, host in enumerate(read_worker_dns(STATE_PATH)):
+        typer.echo(f'{i}\t{host}')
+
+
 @app.command()
 def login(
     worker: Optional[int] = typer.Argument(
         None,
         help='Index of the worker to log into (default: the master).',
     ),
-    list_workers: bool = typer.Option(
-        False, '--list', help='List the workers and exit.',
-    ),
 ):
     """SSH into the master node, or into a worker by index.
     """
-    if list_workers or worker is not None:
+    if worker is None:
+        host = read_master_dns()
+    else:
         workers = read_worker_dns(STATE_PATH)
-
-        if list_workers:
-            for i, host in enumerate(workers):
-                typer.echo(f'{i}\t{host}')
-            return
 
         if not 0 <= worker < len(workers):
             logger.error(
                 f'No worker {worker}: there are {len(workers)} '
-                '(see `./cluster.sh login --list`).'
+                '(see `./cluster.sh list`).'
             )
             raise typer.Exit(1)
 
         host = workers[worker]
-    else:
-        host = read_master_dns()
 
     subprocess.run(['ssh', f'ubuntu@{host}'])
 

@@ -90,7 +90,11 @@ Delete the leftover security groups and network interfaces from destroyed cluste
 
 ### `./cluster.sh login [worker]`
  
-SSH into the master node, or into a worker by index. `./cluster.sh login --list` prints the workers and their indices.
+SSH into the master node, or into a worker by index (see `list`).
+
+### `./cluster.sh list`
+
+Print the workers and their indices.
 
 ### `./cluster.sh gpu [--samples 5] [--interval 2]`
 
