@@ -749,31 +749,36 @@ def login(
     subprocess.run(['ssh', f'ubuntu@{host}'])
 
 
-GPU_QUERY = (
-    'nvidia-smi --query-gpu=index,name,utilization.gpu,utilization.memory,'
-    'memory.used,memory.total,power.draw,power.limit --format=csv,noheader'
-)
-
-# One line per sample: cpu busy % over a 1s window, 1-minute load average, core
-# count, available and total memory in MiB.
-CPU_QUERY = (
+# One sample per worker. Rows are tagged `cpu` or `gpu`; the gpu rows are only
+# there if the worker has nvidia-smi. The cpu row is: busy % over a 1s window,
+# 1-minute load average, core count, available and total memory in MiB.
+STATS_QUERY = (
     'a=$(head -1 /proc/stat); sleep 1; b=$(head -1 /proc/stat); '
     'echo "$a $b" | awk \'{'
     't1=$2+$3+$4+$5+$6+$7+$8+$9; i1=$5+$6; '
     't2=$13+$14+$15+$16+$17+$18+$19+$20; i2=$16+$17; '
-    'printf "%.1f,", 100*(1-(i2-i1)/(t2-t1))}\'; '
+    'printf "cpu,%.1f,", 100*(1-(i2-i1)/(t2-t1))}\'; '
     'awk \'{printf "%s,", $1}\' /proc/loadavg; '
     'printf "%s," "$(nproc)"; '
-    'free -m | awk \'/^Mem:/{print $7","$2}\''
+    'free -m | awk \'/^Mem:/{print $7","$2}\'; '
+    'if command -v nvidia-smi >/dev/null; then '
+    'nvidia-smi --query-gpu=index,name,utilization.gpu,utilization.memory,'
+    'memory.used,memory.total,power.draw,power.limit --format=csv,noheader '
+    '| sed "s/^/gpu,/"; fi'
 )
 
 
-def sample_workers(
-    query: str, samples: int, interval: float,
-) -> list[tuple[str, list[list[str]] | str]]:
-    """Run a query that prints one CSV line per row on every worker `samples`
-    times, `interval` seconds apart. Returns each worker's parsed rows, or an
-    error message if it couldn't be sampled.
+@app.command()
+def stats(
+    interval: float = typer.Option(
+        2.0, '--interval', '-n', help='Seconds between samples.',
+    ),
+    samples: int = typer.Option(
+        5, '--samples', '-s', help='Number of samples to take.',
+    ),
+):
+    """Sample CPU and memory (and GPU, where there is one) usage on every
+    running worker and print the averages, to check what a job is bound by.
     """
     workers = read_worker_dns(STATE_PATH)
     if not workers:
@@ -782,89 +787,50 @@ def sample_workers(
 
     cluster = Cluster.from_tfstate()
 
-    def sample(host: str) -> tuple[str, list[list[str]] | str]:
+    def sample(host: str) -> list[list[str]] | str:
+        command = (
+            f'for i in $(seq {samples}); do {STATS_QUERY};'
+            f' if [ $i -lt {samples} ]; then sleep {interval}; fi; done'
+        )
         try:
             with cluster.ssh_client(host=host, retry_timeout=30) as client:
-                command = (
-                    f'for i in $(seq {samples}); do {query};'
-                    f' if [ $i -lt {samples} ]; then sleep {interval}; fi; done'
-                )
                 _, stdout, stderr = client.exec_command(command)
                 out = stdout.read().decode()
                 if stdout.channel.recv_exit_status():
-                    err = stderr.read().decode().strip()
-                    return host, err or out.strip() or 'failed'
+                    return stderr.read().decode().strip() or 'failed'
         except (OSError, paramiko.SSHException) as e:
-            return host, repr(e)
+            return repr(e)
 
-        return host, [
-            [c.strip() for c in line.split(',')]
-            for line in out.splitlines() if line.strip()
-        ]
+        return [[c.strip() for c in line.split(',')] for line in out.splitlines()]
+
+    def avg(rows: list[list[str]], col: int) -> float:
+        return sum(float(r[col].split()[0]) for r in rows) / len(rows)
 
     with ThreadPoolExecutor(len(workers)) as pool:
-        return list(pool.map(sample, workers))
+        results = pool.map(sample, workers)
 
-
-def num(value: str) -> float:
-    return float(value.split()[0])
-
-
-@app.command()
-def gpu(
-    interval: float = typer.Option(
-        2.0, '--interval', '-n', help='Seconds between samples.',
-    ),
-    samples: int = typer.Option(
-        5, '--samples', '-s', help='Number of samples to take.',
-    ),
-):
-    """Sample GPU utilization on every running worker with `nvidia-smi` and
-    print the per-GPU average, to check whether a job keeps the GPUs busy.
-    """
-    for host, rows in sample_workers(GPU_QUERY, samples, interval):
+    for host, rows in zip(workers, results):
         if isinstance(rows, str):
             logger.warning(f'{host}: {rows}')
             continue
 
-        by_gpu: dict[str, list[list[str]]] = {}
-        for row in rows:
-            by_gpu.setdefault(row[0], []).append(row)
-
-        for idx, gpu_rows in by_gpu.items():
-            avg = lambda col: sum(num(r[col]) for r in gpu_rows) / len(gpu_rows)
-            typer.echo(
-                f'{host} gpu{idx} {gpu_rows[0][1]}: '
-                f'util {avg(2):.0f}%  mem-bw {avg(3):.0f}%  '
-                f'mem {avg(4):.0f}/{num(gpu_rows[0][5]):.0f} MiB  '
-                f'power {avg(6):.0f}/{num(gpu_rows[0][7]):.0f} W'
-            )
-
-
-@app.command()
-def cpu(
-    interval: float = typer.Option(
-        2.0, '--interval', '-n', help='Seconds between samples.',
-    ),
-    samples: int = typer.Option(
-        5, '--samples', '-s', help='Number of samples to take.',
-    ),
-):
-    """Sample CPU and memory usage on every running worker and print the
-    average, to check whether a job is CPU or memory bound.
-    """
-    for host, rows in sample_workers(CPU_QUERY, samples, interval):
-        if isinstance(rows, str):
-            logger.warning(f'{host}: {rows}')
-            continue
-
-        avg = lambda col: sum(num(r[col]) for r in rows) / len(rows)
-        total = num(rows[0][4])
+        cpu = [r[1:] for r in rows if r[0] == 'cpu']
+        total = float(cpu[0][4])
         typer.echo(
-            f'{host} cpu {avg(0):.0f}%  '
-            f'load {avg(1):.1f}/{num(rows[0][2]):.0f} cores  '
-            f'mem {total - avg(3):.0f}/{total:.0f} MiB'
+            f'{host} cpu {avg(cpu, 0):.0f}%  '
+            f'load {avg(cpu, 1):.1f}/{cpu[0][2]} cores  '
+            f'mem {total - avg(cpu, 3):.0f}/{total:.0f} MiB'
         )
+
+        gpus = [r[1:] for r in rows if r[0] == 'gpu']
+        for idx in sorted({g[0] for g in gpus}):
+            g = [r for r in gpus if r[0] == idx]
+            typer.echo(
+                f'{host} gpu{idx} {g[0][1]}: '
+                f'util {avg(g, 2):.0f}%  mem-bw {avg(g, 3):.0f}%  '
+                f'mem {avg(g, 4):.0f}/{float(g[0][5].split()[0]):.0f} MiB  '
+                f'power {avg(g, 6):.0f}/{float(g[0][7].split()[0]):.0f} W'
+            )
 
 
 @app.command()
