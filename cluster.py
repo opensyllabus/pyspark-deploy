@@ -754,18 +754,26 @@ GPU_QUERY = (
     'memory.used,memory.total,power.draw,power.limit --format=csv,noheader'
 )
 
+# One line per sample: cpu busy % over a 1s window, 1-minute load average, core
+# count, available and total memory in MiB.
+CPU_QUERY = (
+    'a=$(head -1 /proc/stat); sleep 1; b=$(head -1 /proc/stat); '
+    'echo "$a $b" | awk \'{'
+    't1=$2+$3+$4+$5+$6+$7+$8+$9; i1=$5+$6; '
+    't2=$13+$14+$15+$16+$17+$18+$19+$20; i2=$16+$17; '
+    'printf "%.1f,", 100*(1-(i2-i1)/(t2-t1))}\'; '
+    'awk \'{printf "%s,", $1}\' /proc/loadavg; '
+    'printf "%s," "$(nproc)"; '
+    'free -m | awk \'/^Mem:/{print $7","$2}\''
+)
 
-@app.command()
-def gpu(
-    interval: float = typer.Option(
-        2.0, '--interval', '-n', help='Seconds between samples.',
-    ),
-    samples: int = typer.Option(
-        5, '--samples', '-s', help='Number of samples to take.',
-    ),
-):
-    """Sample GPU utilization on every running worker with `nvidia-smi` and
-    print the per-GPU average, to check whether a job keeps the GPUs busy.
+
+def sample_workers(
+    query: str, samples: int, interval: float,
+) -> list[tuple[str, list[list[str]] | str]]:
+    """Run a query that prints one CSV line per row on every worker `samples`
+    times, `interval` seconds apart. Returns each worker's parsed rows, or an
+    error message if it couldn't be sampled.
     """
     workers = read_worker_dns(STATE_PATH)
     if not workers:
@@ -774,11 +782,11 @@ def gpu(
 
     cluster = Cluster.from_tfstate()
 
-    def sample(host: str) -> tuple[str, list[list[list[str]]] | str]:
+    def sample(host: str) -> tuple[str, list[list[str]] | str]:
         try:
             with cluster.ssh_client(host=host, retry_timeout=30) as client:
                 command = (
-                    f'for i in $(seq {samples}); do {GPU_QUERY};'
+                    f'for i in $(seq {samples}); do {query};'
                     f' if [ $i -lt {samples} ]; then sleep {interval}; fi; done'
                 )
                 _, stdout, stderr = client.exec_command(command)
@@ -794,13 +802,27 @@ def gpu(
             for line in out.splitlines() if line.strip()
         ]
 
-    def num(value: str) -> float:
-        return float(value.split()[0])
-
     with ThreadPoolExecutor(len(workers)) as pool:
-        results = list(pool.map(sample, workers))
+        return list(pool.map(sample, workers))
 
-    for host, rows in results:
+
+def num(value: str) -> float:
+    return float(value.split()[0])
+
+
+@app.command()
+def gpu(
+    interval: float = typer.Option(
+        2.0, '--interval', '-n', help='Seconds between samples.',
+    ),
+    samples: int = typer.Option(
+        5, '--samples', '-s', help='Number of samples to take.',
+    ),
+):
+    """Sample GPU utilization on every running worker with `nvidia-smi` and
+    print the per-GPU average, to check whether a job keeps the GPUs busy.
+    """
+    for host, rows in sample_workers(GPU_QUERY, samples, interval):
         if isinstance(rows, str):
             logger.warning(f'{host}: {rows}')
             continue
@@ -817,6 +839,32 @@ def gpu(
                 f'mem {avg(4):.0f}/{num(gpu_rows[0][5]):.0f} MiB  '
                 f'power {avg(6):.0f}/{num(gpu_rows[0][7]):.0f} W'
             )
+
+
+@app.command()
+def cpu(
+    interval: float = typer.Option(
+        2.0, '--interval', '-n', help='Seconds between samples.',
+    ),
+    samples: int = typer.Option(
+        5, '--samples', '-s', help='Number of samples to take.',
+    ),
+):
+    """Sample CPU and memory usage on every running worker and print the
+    average, to check whether a job is CPU or memory bound.
+    """
+    for host, rows in sample_workers(CPU_QUERY, samples, interval):
+        if isinstance(rows, str):
+            logger.warning(f'{host}: {rows}')
+            continue
+
+        avg = lambda col: sum(num(r[col]) for r in rows) / len(rows)
+        total = num(rows[0][4])
+        typer.echo(
+            f'{host} cpu {avg(0):.0f}%  '
+            f'load {avg(1):.1f}/{num(rows[0][2]):.0f} cores  '
+            f'mem {total - avg(3):.0f}/{total:.0f} MiB'
+        )
 
 
 @app.command()

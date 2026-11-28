@@ -100,6 +100,10 @@ Print the workers and their indices.
 
 Sample `nvidia-smi` on every running worker and print each GPU's average utilization, memory and power draw, to check whether a running job keeps the GPUs busy. Utilization well below 100%, or power far under the limit, means the GPU is starving.
 
+### `./cluster.sh cpu [--samples 5] [--interval 2]`
+
+Sample CPU and memory usage on every running worker and print the average CPU utilization, 1-minute load against core count, and memory in use. Use it with `gpu` to tell whether a job is CPU or memory bound.
+
 ### `./cluster.sh admin`
  
 Open the Spark web UI in a browser.
