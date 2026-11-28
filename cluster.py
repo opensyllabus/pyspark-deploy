@@ -771,10 +771,10 @@ STATS_QUERY = (
 @app.command()
 def stats(
     interval: float = typer.Option(
-        2.0, '--interval', '-n', help='Seconds between samples.',
+        2.0, '--interval', '-n', min=0, help='Seconds between samples.',
     ),
     samples: int = typer.Option(
-        5, '--samples', '-s', help='Number of samples to take.',
+        5, '--samples', '-s', min=1, help='Number of samples to take.',
     ),
 ):
     """Sample CPU and memory (and GPU, where there is one) usage on every
