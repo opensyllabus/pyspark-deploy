@@ -749,9 +749,9 @@ def login(
     subprocess.run(['ssh', f'ubuntu@{host}'])
 
 
-# One sample per worker. Rows are tagged `cpu` or `gpu`; the gpu rows are only
-# there if the worker has nvidia-smi. The cpu row is: busy % over a 1s window,
-# 1-minute load average, core count, available and total memory in MiB.
+# One sample per node. Rows are tagged `cpu` or `gpu`; the gpu rows are only
+# there if the node has a working nvidia-smi. The cpu row is: busy % over a 1s
+# window, 1-minute load average, core count, available and total memory in MiB.
 STATS_QUERY = (
     'a=$(head -1 /proc/stat); sleep 1; b=$(head -1 /proc/stat); '
     'echo "$a $b" | awk \'{'
@@ -761,10 +761,10 @@ STATS_QUERY = (
     'awk \'{printf "%s,", $1}\' /proc/loadavg; '
     'printf "%s," "$(nproc)"; '
     'free -m | awk \'/^Mem:/{print $7","$2}\'; '
-    'if command -v nvidia-smi >/dev/null; then '
-    'nvidia-smi --query-gpu=index,name,utilization.gpu,utilization.memory,'
-    'memory.used,memory.total,power.draw,power.limit --format=csv,noheader '
-    '| sed "s/^/gpu,/"; fi'
+    'if g=$(nvidia-smi --query-gpu=index,name,utilization.gpu,'
+    'utilization.memory,memory.used,memory.total,power.draw,power.limit '
+    '--format=csv,noheader 2>/dev/null); then '
+    'echo "$g" | sed "s/^/gpu,/"; fi'
 )
 
 
@@ -777,15 +777,12 @@ def stats(
         5, '--samples', '-s', min=1, help='Number of samples to take.',
     ),
 ):
-    """Sample CPU and memory (and GPU, where there is one) usage on every
-    running worker and print the averages, to check what a job is bound by.
+    """Sample CPU and memory (and GPU, where there is one) usage on the master
+    and every running worker and print the averages, to check what a job is
+    bound by.
     """
-    workers = read_worker_dns(STATE_PATH)
-    if not workers:
-        logger.error('No workers found in the Terraform state.')
-        raise typer.Exit(1)
-
     cluster = Cluster.from_tfstate()
+    hosts = [cluster.master_dns, *cluster.worker_dns]
 
     def sample(host: str) -> list[list[str]] | str:
         command = (
@@ -806,10 +803,10 @@ def stats(
     def avg(rows: list[list[str]], col: int) -> float:
         return sum(float(r[col].split()[0]) for r in rows) / len(rows)
 
-    with ThreadPoolExecutor(len(workers)) as pool:
-        results = pool.map(sample, workers)
+    with ThreadPoolExecutor(len(hosts)) as pool:
+        results = pool.map(sample, hosts)
 
-    for host, rows in zip(workers, results):
+    for host, rows in zip(hosts, results):
         if isinstance(rows, str):
             logger.warning(f'{host}: {rows}')
             continue
