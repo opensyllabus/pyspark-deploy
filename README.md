@@ -30,9 +30,15 @@ Then, custom cluster "profiles" can be defined as `.tfvars` files under `../clus
 `../cluster/profiles/cpu.tfvars`
 
 ```hcl
-spot_worker_count    = 30
-worker_instance_type = "m5d.metal"
-executor_memory      = "360g"
+spot_worker_count = 30
+executor_memory   = "360g"
+
+# Spot workers come from an Auto Scaling group that draws on all of these
+# pools. Keep them the same size, so that `executor_memory` fits every one.
+spot_worker_instance_types = [
+  "m5.24xlarge", "m5.metal", "m5a.24xlarge", "m6i.24xlarge",
+  "m6a.24xlarge", "m7i.24xlarge", "m7i.metal-24xl", "m7a.24xlarge",
+]
 ```
 
 `../cluster/profiles/gpu.tfvars`

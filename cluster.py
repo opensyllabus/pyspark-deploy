@@ -91,21 +91,42 @@ def validate_job_id(job_id: str) -> str:
 
 
 def read_worker_dns(src: str) -> list[str]:
-    """Read the public DNS of the worker nodes from the Terraform state.
-    Workers that are stopped (eg, interrupted spot instances) have none and
-    are skipped.
+    """Public DNS of the running worker nodes: every running instance in the
+    cluster's security group except the master. Asked of AWS rather than read
+    from the Terraform state, because the spot workers belong to an Auto
+    Scaling group and aren't in it. Workers that are stopped or terminated
+    (eg, after a `--drain` job) have no DNS and are skipped.
     """
     with open(src) as fh:
         resources = json.load(fh).get('resources', [])
 
-    return [
-        instance['attributes']['public_dns']
-        for r in resources
-        if r['type'] == 'aws_instance'
-        and r['name'] in ('workers', 'spot_workers')
-        for instance in r['instances']
-        if instance['attributes'].get('public_dns')
+    attrs = [
+        (r['type'], r['name'], i['attributes'])
+        for r in resources if r['mode'] == 'managed'
+        for i in r['instances']
     ]
+    security_group = next(
+        a['id'] for t, _, a in attrs if t == 'aws_security_group'
+    )
+    master = next(
+        a['id'] for t, n, a in attrs if t == 'aws_instance' and n == 'master'
+    )
+
+    instances = [
+        i
+        for r in aws(
+            read_state_region(resources), 'describe-instances',
+            '--filters',
+            f'Name=instance.group-id,Values={security_group}',
+            'Name=instance-state-name,Values=running',
+        )['Reservations']
+        for i in r['Instances']
+        if i['InstanceId'] != master and i.get('PublicDnsName')
+    ]
+
+    # A stable order, so that the indices from `list` match `login`.
+    instances.sort(key=lambda i: i['InstanceId'])
+    return [i['PublicDnsName'] for i in instances]
 
 
 @dataclass
@@ -368,11 +389,12 @@ def terraform(
     return proc.returncode
 
 
-def aws(region: str, *args: str):
-    """Run an `aws ec2` command and return its parsed JSON output, if any.
+def aws(region: str, *args: str, service: str = 'ec2'):
+    """Run an `aws <service>` command (`ec2` by default) and return its parsed
+    JSON output, if any.
     """
     out = subprocess.run(
-        ['aws', 'ec2', *args, '--region', region, '--output', 'json'],
+        ['aws', service, *args, '--region', region, '--output', 'json'],
         check=True,
         capture_output=True,
         text=True,
@@ -381,14 +403,14 @@ def aws(region: str, *args: str):
     return json.loads(out) if out.strip() else None
 
 
-def aws_idempotent(region: str, *args: str):
+def aws_idempotent(region: str, *args: str, service: str = 'ec2'):
     """Like `aws`, but treat "already gone" errors as success so that a retry
     after a partial failure doesn't trip over completed operations.
     """
     try:
-        return aws(region, *args)
+        return aws(region, *args, service=service)
     except subprocess.CalledProcessError as e:
-        if 'NotFound' in (e.stderr or ''):
+        if 'NotFound' in (e.stderr or '') or 'not found' in (e.stderr or ''):
             logger.info(f'Already gone, skipping: {args[0]}')
             return None
         raise
@@ -399,8 +421,9 @@ def fast_destroy() -> bool:
 
     Terraform's destroy blocks until every instance is fully `terminated`,
     which is slow. Instead, cancel the spot requests (so that AWS doesn't
-    relaunch the workers), ask AWS to terminate the instances, delete the key
-    pair, and forget the state. The security group and master network
+    relaunch the workers) and delete the spot workers' Auto Scaling group
+    (which terminates its instances) and launch template, ask AWS to terminate
+    the other instances, delete the key pair, and forget the state. The security group and master network
     interface can't be deleted until the instances are gone, so they are left
     for `./cluster.sh clean`. Returns True on success.
     """
@@ -422,12 +445,26 @@ def fast_destroy() -> bool:
         a['spot_instance_request_id'] for t, a in attrs
         if t == 'aws_instance' and a.get('spot_instance_request_id')
     ]
+    groups = [a['name'] for t, a in attrs if t == 'aws_autoscaling_group']
+    templates = [a['id'] for t, a in attrs if t == 'aws_launch_template']
     keys = [a['key_name'] for t, a in attrs if t == 'aws_key_pair']
     region = read_state_region(resources)
 
     try:
         # One call per ID, so that a single already-gone resource (from a
         # previous partial attempt) doesn't fail the whole batch.
+        # Before anything else, or the group relaunches what is terminated.
+        for group in groups:
+            logger.info(f'Deleting Auto Scaling group: {group}')
+            aws_idempotent(region, 'delete-auto-scaling-group',
+                           '--auto-scaling-group-name', group,
+                           '--force-delete', service='autoscaling')
+
+        for template in templates:
+            logger.info(f'Deleting launch template: {template}')
+            aws_idempotent(region, 'delete-launch-template',
+                           '--launch-template-id', template)
+
         for request in spot_requests:
             logger.info(f'Cancelling spot request: {request}')
             aws_idempotent(region, 'cancel-spot-instance-requests',
@@ -782,7 +819,7 @@ def stats(
     """
     workers = read_worker_dns(STATE_PATH)
     if not workers:
-        logger.error('No workers found in the Terraform state.')
+        logger.error('No running workers found.')
         raise typer.Exit(1)
 
     cluster = Cluster.from_tfstate()

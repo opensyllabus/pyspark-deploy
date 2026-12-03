@@ -49,6 +49,15 @@ variable "worker_instance_type" {
   default = "c5.xlarge"
 }
 
+# Instance types the spot workers may use, all of which should have the same
+# vCPU and memory (so that `executor_memory` fits every one). The spot
+# workers are launched by an Auto Scaling group that picks from these pools
+# by capacity and price. Defaults to just `worker_instance_type`.
+variable "spot_worker_instance_types" {
+  type    = list(string)
+  default = []
+}
+
 variable "executor_memory" {
   default = "4g"
 }

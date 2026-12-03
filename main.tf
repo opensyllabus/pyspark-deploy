@@ -93,6 +93,12 @@ resource "aws_network_interface" "master" {
 }
 
 locals {
+  # Known up front (not from the ASG resource, which depends on the user data)
+  # so that the nodes can scale the group down.
+  spot_asg_name = "pyspark-deploy-workers-${aws_security_group.spark.id}"
+}
+
+locals {
   user_data_vars = {
     ecr_server             = var.ecr_server
     ecr_repo               = var.ecr_repo
@@ -109,6 +115,7 @@ locals {
     aws_region             = var.aws_region
     security_group_id      = aws_security_group.spark.id
     idle_shutdown_minutes  = var.idle_shutdown_minutes
+    spot_asg_name          = local.spot_asg_name
   }
 }
 
@@ -175,32 +182,92 @@ resource "aws_instance" "workers" {
   }
 }
 
-# Spot workers use aws_instance + instance_market_options rather than
-# aws_spot_instance_request, whose destroy often hangs until the 20m timeout.
-# The persistent request with "stop" behavior means an interrupted worker is
-# stopped and restarted by AWS when capacity returns; the per-boot script in
-# cloud-config.yaml then restarts the Spark worker and it rejoins the master.
-resource "aws_instance" "spot_workers" {
-  ami                         = var.aws_ami
-  instance_type               = var.worker_instance_type
-  subnet_id                   = var.aws_subnet_id
-  vpc_security_group_ids      = [aws_security_group.spark.id]
-  key_name                    = aws_key_pair.spark.key_name
-  associate_public_ip_address = true
-  count                       = var.spot_worker_count
-  user_data                   = local.worker_user_data
+# Spot workers are an Auto Scaling group rather than aws_instance resources,
+# so that they can draw on several instance types' spot pools at once: a
+# single type often can't be filled at this size. An interrupted worker is
+# replaced by a new instance (of whichever type has capacity), which boots
+# through cloud-config.yaml and rejoins the master. Scale the group to 0
+# before terminating the instances, or it relaunches them: see
+# `cluster-terminate` and `fast_destroy`.
+data "aws_ami" "worker" {
+  include_deprecated = true
 
-  instance_market_options {
-    market_type = "spot"
+  filter {
+    name   = "image-id"
+    values = [var.aws_ami]
+  }
+}
 
-    spot_options {
-      spot_instance_type             = "persistent"
-      instance_interruption_behavior = "stop"
+locals {
+  spot_worker_types = (
+    length(var.spot_worker_instance_types) > 0
+    ? var.spot_worker_instance_types
+    : [var.worker_instance_type]
+  )
+}
+
+resource "aws_launch_template" "spot_workers" {
+  count       = var.spot_worker_count > 0 ? 1 : 0
+  name_prefix = "pyspark-deploy-workers-"
+  image_id    = var.aws_ami
+  key_name    = aws_key_pair.spark.key_name
+  user_data   = base64encode(local.worker_user_data)
+
+  block_device_mappings {
+    device_name = data.aws_ami.worker.root_device_name
+
+    ebs {
+      volume_size = var.root_vol_size
     }
   }
 
-  root_block_device {
-    volume_size = var.root_vol_size
+  network_interfaces {
+    associate_public_ip_address = true
+    security_groups             = [aws_security_group.spark.id]
+  }
+
+  tag_specifications {
+    resource_type = "instance"
+
+    tags = {
+      Name    = "spark-worker"
+      Project = "pyspark-deploy"
+    }
+  }
+}
+
+resource "aws_autoscaling_group" "spot_workers" {
+  count               = var.spot_worker_count > 0 ? 1 : 0
+  name                = local.spot_asg_name
+  vpc_zone_identifier = [var.aws_subnet_id]
+  min_size            = 0
+  max_size            = var.spot_worker_count
+  desired_capacity    = var.spot_worker_count
+
+  # Don't make `apply` wait for spot capacity that may take a while to show up.
+  wait_for_capacity_timeout = "0"
+
+  mixed_instances_policy {
+    instances_distribution {
+      on_demand_base_capacity                  = 0
+      on_demand_percentage_above_base_capacity = 0
+      spot_allocation_strategy                 = "price-capacity-optimized"
+    }
+
+    launch_template {
+      launch_template_specification {
+        launch_template_id = aws_launch_template.spot_workers[0].id
+        version            = "$Latest"
+      }
+
+      dynamic "override" {
+        for_each = local.spot_worker_types
+
+        content {
+          instance_type = override.value
+        }
+      }
+    }
   }
 }
 
