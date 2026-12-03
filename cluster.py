@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Optional, Iterator, TextIO
 from pathlib import Path
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from loguru import logger
 
 
@@ -106,11 +106,17 @@ def read_worker_dns(src: str) -> list[str]:
         for i in r['instances']
     ]
     security_group = next(
-        a['id'] for t, _, a in attrs if t == 'aws_security_group'
+        (a['id'] for t, _, a in attrs if t == 'aws_security_group'), None
     )
     master = next(
-        a['id'] for t, n, a in attrs if t == 'aws_instance' and n == 'master'
+        (a['id'] for t, n, a in attrs
+         if t == 'aws_instance' and n == 'master'),
+        None,
     )
+
+    # A partial `apply` (or a master being replaced) can leave either out.
+    if security_group is None or master is None:
+        return []
 
     instances = [
         i
@@ -133,7 +139,6 @@ def read_worker_dns(src: str) -> list[str]:
 class Cluster:
 
     master_dns: str
-    worker_dns: list[str] = field(default_factory=list)
 
     @classmethod
     def from_tfstate(
@@ -151,7 +156,7 @@ class Cluster:
                 'Unable to read master node DNS. Is the cluster up?'
             )
 
-        return cls(master_dns, read_worker_dns(src))
+        return cls(master_dns)
 
     @property
     def web_ui_url(self) -> str:
@@ -410,7 +415,10 @@ def aws_idempotent(region: str, *args: str, service: str = 'ec2'):
     try:
         return aws(region, *args, service=service)
     except subprocess.CalledProcessError as e:
-        if 'NotFound' in (e.stderr or '') or 'not found' in (e.stderr or ''):
+        stderr = e.stderr or ''
+        # An error code (eg, InvalidKeyPair.NotFound), or the Auto Scaling
+        # API's plain-text equivalent.
+        if 'NotFound' in stderr or 'AutoScalingGroup name not found' in stderr:
             logger.info(f'Already gone, skipping: {args[0]}')
             return None
         raise
@@ -420,12 +428,12 @@ def fast_destroy() -> bool:
     """Tear down the cluster without waiting for instances to terminate.
 
     Terraform's destroy blocks until every instance is fully `terminated`,
-    which is slow. Instead, cancel the spot requests (so that AWS doesn't
-    relaunch the workers) and delete the spot workers' Auto Scaling group
-    (which terminates its instances) and launch template, ask AWS to terminate
-    the other instances, delete the key pair, and forget the state. The security group and master network
-    interface can't be deleted until the instances are gone, so they are left
-    for `./cluster.sh clean`. Returns True on success.
+    which is slow. Instead, delete the spot workers' Auto Scaling group (which
+    terminates its instances, and stops AWS relaunching them) and launch
+    template, terminate the other instances, delete the key pair, and forget
+    the state. The security group and master network interface can't be
+    deleted until the instances are gone, so they are left for
+    `./cluster.sh clean`. Returns True on success.
     """
     if not STATE_PATH.exists():
         logger.info('No Terraform state, nothing to destroy.')
@@ -445,7 +453,12 @@ def fast_destroy() -> bool:
         a['spot_instance_request_id'] for t, a in attrs
         if t == 'aws_instance' and a.get('spot_instance_request_id')
     ]
-    groups = [a['name'] for t, a in attrs if t == 'aws_autoscaling_group']
+    # The group may be missing from the state if `apply` was interrupted
+    # before it was saved, but its name follows from the security group's.
+    groups = {a['name'] for t, a in attrs if t == 'aws_autoscaling_group'} | {
+        f"pyspark-deploy-workers-{a['id']}"
+        for t, a in attrs if t == 'aws_security_group'
+    }
     templates = [a['id'] for t, a in attrs if t == 'aws_launch_template']
     keys = [a['key_name'] for t, a in attrs if t == 'aws_key_pair']
     region = read_state_region(resources)
@@ -709,32 +722,22 @@ def update():
     cluster = Cluster.from_tfstate()
     failed = []
 
-    # The state still lists nodes that were terminated since (eg, workers
-    # after a `--drain` job, or spot workers stopped by an interruption), so
-    # ask AWS which are actually running instead of waiting on SSH to time out.
-    hosts = [cluster.master_dns, *cluster.worker_dns]
+    # The state outlives the master (eg, after an idle shutdown), so check it
+    # is running instead of waiting on SSH to time out.
     with open(STATE_PATH) as fh:
         region = read_state_region(json.load(fh).get('resources', []))
-    running = {
-        i['PublicDnsName']
-        for r in aws(
-            region, 'describe-instances',
-            '--filters',
-            f'Name=dns-name,Values={",".join(hosts)}',
-            'Name=instance-state-name,Values=running',
-        )['Reservations']
-        for i in r['Instances']
-    }
+    running = aws(
+        region, 'describe-instances',
+        '--filters',
+        f'Name=dns-name,Values={cluster.master_dns}',
+        'Name=instance-state-name,Values=running',
+    )['Reservations']
 
-    if cluster.master_dns not in running:
+    if not running:
         logger.error('The master is not running. Is the cluster up?')
         raise typer.Exit(1)
 
-    for host in hosts:
-        if host not in running:
-            logger.warning(f'Skipping {host}: not running.')
-            continue
-
+    for host in [cluster.master_dns, *read_worker_dns(STATE_PATH)]:
         logger.info(f'Updating {host}...')
         try:
             code = cluster.update_image(host)

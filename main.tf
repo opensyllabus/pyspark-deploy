@@ -115,7 +115,7 @@ locals {
     aws_region             = var.aws_region
     security_group_id      = aws_security_group.spark.id
     idle_shutdown_minutes  = var.idle_shutdown_minutes
-    spot_asg_name          = local.spot_asg_name
+    spot_asg_name          = var.spot_worker_count > 0 ? local.spot_asg_name : ""
   }
 }
 
@@ -249,7 +249,7 @@ resource "aws_autoscaling_group" "spot_workers" {
 
   mixed_instances_policy {
     instances_distribution {
-      on_demand_base_capacity                  = 0
+      on_demand_base_capacity                  = var.spot_worker_on_demand_base
       on_demand_percentage_above_base_capacity = 0
       spot_allocation_strategy                 = "price-capacity-optimized"
     }
