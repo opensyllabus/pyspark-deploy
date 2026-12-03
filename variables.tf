@@ -66,6 +66,13 @@ variable "spot_worker_count" {
   default = 0
 }
 
+# How many of the Auto Scaling group's workers are on-demand rather than spot.
+# These can't be reclaimed, so they keep the shuffle data on their disks for the
+# whole job. Must not exceed `spot_worker_count`.
+variable "spot_worker_on_demand_base" {
+  default = 0
+}
+
 variable "on_demand_worker_count" {
   default = 0
 }

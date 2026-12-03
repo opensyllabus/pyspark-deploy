@@ -41,7 +41,7 @@ spot_worker_instance_types = [
 ]
 ```
 
-If a spot worker is interrupted, the Auto Scaling group replaces it with a new instance (of whichever type has capacity), so anything on the old worker's disk is lost. The AWS credentials in the tfvars are also used on the cluster's nodes to terminate it, so they need `autoscaling:UpdateAutoScalingGroup` as well as the EC2 permissions.
+If a spot worker is interrupted, the Auto Scaling group replaces it with a new instance (of whichever type has capacity), so anything on the old worker's disk is lost, including shuffle files, which fails the stage that needs them (`spark.stage.maxConsecutiveAttempts` is raised to 20 to ride out the churn). Set `spot_worker_on_demand_base` to keep that many of the workers on-demand, so that they can't be reclaimed. The AWS credentials in the tfvars are also used on the cluster's nodes to terminate it, so they need `autoscaling:UpdateAutoScalingGroup` as well as the EC2 permissions.
 
 `../cluster/profiles/gpu.tfvars`
 
