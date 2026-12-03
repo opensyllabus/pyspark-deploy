@@ -822,12 +822,8 @@ def stats(
     bound by.
     """
     workers = read_worker_dns(STATE_PATH)
-    if not workers:
-        logger.error('No running workers found.')
-        raise typer.Exit(1)
-
     cluster = Cluster.from_tfstate()
-    hosts = [cluster.master_dns, *cluster.worker_dns]
+    hosts = [cluster.master_dns, *workers]
 
     def sample(host: str) -> list[list[str]] | str:
         command = (
