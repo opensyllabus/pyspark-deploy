@@ -91,6 +91,7 @@ write_files:
 
       spark.master.rest.enabled true
       spark.task.maxFailures 20
+      spark.stage.maxConsecutiveAttempts 20
       spark.hadoop.fs.s3a.connection.maximum 1000
       spark.hadoop.fs.s3a.bucket.all.committer.magic.enabled true
       spark.sql.shuffle.partitions 2000
@@ -155,8 +156,8 @@ write_files:
       echo $code > $dir/exit
 
   # Terminate the instances in this cluster: `workers` leaves this instance
-  # up, `all` terminates it too. Spot requests are cancelled first, because
-  # AWS would otherwise relaunch the workers.
+  # up, `all` terminates it too. The spot workers' Auto Scaling group is
+  # scaled to 0 first, because it would otherwise relaunch them.
   - path: /usr/local/bin/cluster-terminate
     permissions: 0755
     content: |
@@ -165,6 +166,20 @@ write_files:
       export AWS_ACCESS_KEY_ID=${aws_access_key_id}
       export AWS_SECRET_ACCESS_KEY=${aws_secret_access_key}
       export AWS_DEFAULT_REGION=${aws_region}
+
+      # No group (and so nothing to scale) if there are no spot workers. If
+      # the group exists but can't be scaled down, stop here rather than
+      # terminate instances that it would just relaunch.
+      if [ -n "${spot_asg_name}" ]; then
+        out=$(aws autoscaling update-auto-scaling-group \
+          --auto-scaling-group-name ${spot_asg_name} \
+          --min-size 0 --max-size 0 --desired-capacity 0 2>&1) || {
+            case "$out" in
+              *"name not found"*) ;;
+              *) echo "Unable to scale down ${spot_asg_name}: $out" >&2; exit 1 ;;
+            esac
+          }
+      fi
 
       exclude=none
       if [ "$1" = workers ]; then

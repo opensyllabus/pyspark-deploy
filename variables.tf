@@ -49,11 +49,27 @@ variable "worker_instance_type" {
   default = "c5.xlarge"
 }
 
+# Instance types the spot workers may use, all of which should have the same
+# vCPU and memory (so that `executor_memory` fits every one). The spot
+# workers are launched by an Auto Scaling group that picks from these pools
+# by capacity and price. Defaults to just `worker_instance_type`.
+variable "spot_worker_instance_types" {
+  type    = list(string)
+  default = []
+}
+
 variable "executor_memory" {
   default = "4g"
 }
 
 variable "spot_worker_count" {
+  default = 0
+}
+
+# How many of the Auto Scaling group's workers are on-demand rather than spot.
+# These can't be reclaimed, so they keep the shuffle data on their disks for the
+# whole job. Must not exceed `spot_worker_count`.
+variable "spot_worker_on_demand_base" {
   default = 0
 }
 
