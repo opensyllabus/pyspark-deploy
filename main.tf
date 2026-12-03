@@ -247,6 +247,22 @@ resource "aws_autoscaling_group" "spot_workers" {
   # Don't make `apply` wait for spot capacity that may take a while to show up.
   wait_for_capacity_timeout = "0"
 
+  # Changing the launch template (or the instance types) only affects workers
+  # launched from then on. To also replace the running ones, set
+  # `refresh_spot_workers`; it is off by default because the replacement
+  # terminates workers, which kills the executors running on them.
+  dynamic "instance_refresh" {
+    for_each = var.refresh_spot_workers ? [1] : []
+
+    content {
+      strategy = "Rolling"
+
+      preferences {
+        min_healthy_percentage = 50
+      }
+    }
+  }
+
   mixed_instances_policy {
     instances_distribution {
       on_demand_base_capacity                  = var.spot_worker_on_demand_base
@@ -257,7 +273,7 @@ resource "aws_autoscaling_group" "spot_workers" {
     launch_template {
       launch_template_specification {
         launch_template_id = aws_launch_template.spot_workers[0].id
-        version            = "$Latest"
+        version            = aws_launch_template.spot_workers[0].latest_version
       }
 
       dynamic "override" {
