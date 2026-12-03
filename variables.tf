@@ -58,6 +58,14 @@ variable "spot_worker_instance_types" {
   default = []
 }
 
+# Replace the running spot workers (in rolling batches) when the launch
+# template or instance types change, rather than only the workers launched
+# afterwards. Terminates workers, so only set it when no job is running.
+variable "refresh_spot_workers" {
+  type    = bool
+  default = false
+}
+
 variable "executor_memory" {
   default = "4g"
 }

@@ -41,6 +41,8 @@ spot_worker_instance_types = [
 ]
 ```
 
+Changing the launch template (eg, the AMI, `root_vol_size`, or the cloud-init config) or `spot_worker_instance_types` only affects spot workers launched afterwards; running ones keep their old configuration. To roll them onto the new one, either `--drain` and re-apply (a new cluster's workers launch from the latest template), or apply once with `refresh_spot_workers = true` while no job is running, which replaces the workers in batches and so kills any executors on them.
+
 If a spot worker is interrupted, the Auto Scaling group replaces it with a new instance (of whichever type has capacity), so anything on the old worker's disk is lost, including shuffle files, which fails the stage that needs them (`spark.stage.maxConsecutiveAttempts` is raised to 20 to ride out the churn). Set `spot_worker_on_demand_base` to keep that many of the workers on-demand, so that they can't be reclaimed. The AWS credentials in the tfvars are also used on the cluster's nodes to terminate it, so they need `autoscaling:UpdateAutoScalingGroup` as well as the EC2 permissions.
 
 `../cluster/profiles/gpu.tfvars`
