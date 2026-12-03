@@ -106,7 +106,7 @@ Print the workers and their indices.
 
 ### `./cluster.sh stats [--samples 5] [--interval 2]`
 
-Sample usage on every running worker and print the averages: CPU utilization, 1-minute load against core count and memory in use, plus each GPU's utilization, memory and power draw on workers that have one. Use it to tell what a running job is bound by: a GPU well under 100% utilization or far below its power limit is starving.
+Sample usage on every running worker (including master) and print the averages: CPU utilization, 1-minute load against core count and memory in use, plus each GPU's utilization, memory and power draw on workers that have one. Use it to tell what a running job is bound by: a GPU well under 100% utilization or far below its power limit is starving.
 
 ### `./cluster.sh admin`
  
