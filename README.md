@@ -41,6 +41,8 @@ spot_worker_instance_types = [
 ]
 ```
 
+If a spot worker is interrupted, the Auto Scaling group replaces it with a new instance (of whichever type has capacity), so anything on the old worker's disk is lost. The AWS credentials in the tfvars are also used on the cluster's nodes to terminate it, so they need `autoscaling:UpdateAutoScalingGroup` as well as the EC2 permissions.
+
 `../cluster/profiles/gpu.tfvars`
 
 ```hcl
@@ -88,7 +90,7 @@ Show or change what happens to the workers when the running job finishes: `keep`
 
 ### `./cluster.sh destroy`
  
-Destroy the cluster. This cancels the spot requests and tells AWS to terminate the instances, but doesn't wait for them to finish terminating (which `terraform destroy` would), so a new cluster can be created right away. The security group and master network interface can't be deleted until the instances are gone, so they're left behind (they're free, and tagged `Project=pyspark-deploy`) and the Terraform state is moved to `terraform.tfstate.destroyed`.
+Destroy the cluster. This deletes the spot workers' Auto Scaling group (so they aren't relaunched) and tells AWS to terminate the instances, but doesn't wait for them to finish terminating (which `terraform destroy` would), so a new cluster can be created right away. The security group and master network interface can't be deleted until the instances are gone, so they're left behind (they're free, and tagged `Project=pyspark-deploy`) and the Terraform state is moved to `terraform.tfstate.destroyed`.
 
 ### `./cluster.sh clean [--region <region>]`
 

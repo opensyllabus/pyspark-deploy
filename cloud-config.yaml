@@ -166,9 +166,19 @@ write_files:
       export AWS_SECRET_ACCESS_KEY=${aws_secret_access_key}
       export AWS_DEFAULT_REGION=${aws_region}
 
-      aws autoscaling update-auto-scaling-group \
-        --auto-scaling-group-name ${spot_asg_name} \
-        --min-size 0 --max-size 0 --desired-capacity 0 || true
+      # No group (and so nothing to scale) if there are no spot workers. If
+      # the group exists but can't be scaled down, stop here rather than
+      # terminate instances that it would just relaunch.
+      if [ -n "${spot_asg_name}" ]; then
+        out=$(aws autoscaling update-auto-scaling-group \
+          --auto-scaling-group-name ${spot_asg_name} \
+          --min-size 0 --max-size 0 --desired-capacity 0 2>&1) || {
+            case "$out" in
+              *"name not found"*) ;;
+              *) echo "Unable to scale down ${spot_asg_name}: $out" >&2; exit 1 ;;
+            esac
+          }
+      fi
 
       exclude=none
       if [ "$1" = workers ]; then

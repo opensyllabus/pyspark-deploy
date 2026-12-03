@@ -115,7 +115,7 @@ locals {
     aws_region             = var.aws_region
     security_group_id      = aws_security_group.spark.id
     idle_shutdown_minutes  = var.idle_shutdown_minutes
-    spot_asg_name          = local.spot_asg_name
+    spot_asg_name          = var.spot_worker_count > 0 ? local.spot_asg_name : ""
   }
 }
 
