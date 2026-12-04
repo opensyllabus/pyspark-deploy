@@ -165,8 +165,6 @@ resource "aws_instance" "master" {
   }
 }
 
-# TODO: Name tags on the workers.
-
 resource "aws_instance" "workers" {
   ami                         = var.aws_ami
   instance_type               = var.worker_instance_type
@@ -179,6 +177,11 @@ resource "aws_instance" "workers" {
 
   root_block_device {
     volume_size = var.root_vol_size
+  }
+
+  tags = {
+    Name    = "spark-worker"
+    Project = "pyspark-deploy"
   }
 }
 
@@ -230,7 +233,7 @@ resource "aws_launch_template" "spot_workers" {
     resource_type = "instance"
 
     tags = {
-      Name    = "spark-worker"
+      Name    = "spark-spot-worker"
       Project = "pyspark-deploy"
     }
   }
