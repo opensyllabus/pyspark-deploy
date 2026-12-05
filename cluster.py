@@ -24,6 +24,7 @@ STATE_PATH = ROOT_DIR / 'terraform.tfstate'
 DEFAULT_REGION = 'us-east-1'
 CLOUDINIT_LOG_PATH = '/var/log/cloud-init-output.log'
 JOBS_DIR = '/home/ubuntu/jobs'
+UPDATE_PARALLELISM = 10
 JOB_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
 
 
@@ -737,7 +738,7 @@ def update():
         logger.error('The master is not running. Is the cluster up?')
         raise typer.Exit(1)
 
-    for host in [cluster.master_dns, *read_worker_dns(STATE_PATH)]:
+    def update_host(host: str) -> bool:
         logger.info(f'Updating {host}...')
         try:
             code = cluster.update_image(host)
@@ -747,7 +748,21 @@ def update():
 
         if code:
             logger.error(f'Update failed on {host}.')
-            failed.append(host)
+
+        return not code
+
+    # The master goes first so that workers re-register with a fresh master.
+    # The workers are then updated in parallel, since each one spends most of
+    # the time pulling the image.
+    if not update_host(cluster.master_dns):
+        failed.append(cluster.master_dns)
+
+    workers = read_worker_dns(STATE_PATH)
+
+    with ThreadPoolExecutor(max_workers=UPDATE_PARALLELISM) as pool:
+        for host, ok in zip(workers, pool.map(update_host, workers)):
+            if not ok:
+                failed.append(host)
 
     if failed:
         raise typer.Exit(1)
