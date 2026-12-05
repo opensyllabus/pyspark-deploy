@@ -24,7 +24,11 @@ STATE_PATH = ROOT_DIR / 'terraform.tfstate'
 DEFAULT_REGION = 'us-east-1'
 CLOUDINIT_LOG_PATH = '/var/log/cloud-init-output.log'
 JOBS_DIR = '/home/ubuntu/jobs'
-UPDATE_PARALLELISM = 10
+UPDATE_LOG_PATH = '/tmp/spark-update.log'
+UPDATE_STATUS_PATH = '/tmp/spark-update.status'
+# Triggering and checking an update are short SSH calls, so a few threads
+# cover any cluster size.
+UPDATE_PARALLELISM = 16
 JOB_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
 
 
@@ -199,10 +203,14 @@ class Cluster:
                 logger.info(f'SSH not ready ({e}), retrying...')
                 time.sleep(retry_interval)
 
-    def update_image(self, host: str) -> int:
+    def update_image(self, host: str, detach: bool = False) -> int:
         """Re-pull the Docker image on a node and restart the Spark container.
         The cached image is removed so that `docker run` in the per-boot script
         pulls the current one. Returns the exit status.
+
+        With `detach`, the update is started in the background on the node and
+        this returns as soon as it has started, with its output and exit status
+        left in `UPDATE_LOG_PATH` and `UPDATE_STATUS_PATH` for `update_status`.
         """
         # The container may already be gone (eg, after an interrupted update),
         # and `--rm` removal is asynchronous, so tolerate both. Pruning all
@@ -214,13 +222,51 @@ class Cluster:
             ' && sudo sh /var/lib/cloud/scripts/per-boot/start-spark.sh'
         )
 
+        if detach:
+            # `setsid` and `nohup` keep the update alive after the SSH session
+            # closes. The status file is removed first so that a leftover one
+            # from a previous update isn't read as this one's result.
+            script = shlex.quote(f'({command}); echo $? > {UPDATE_STATUS_PATH}')
+            command = (
+                f'rm -f {UPDATE_STATUS_PATH};'
+                f' setsid nohup sh -c {script}'
+                f' >{UPDATE_LOG_PATH} 2>&1 </dev/null &'
+            )
+
         with self.ssh_client(host=host, retry_timeout=120) as client:
-            _, stdout, _ = client.exec_command(command, get_pty=True)
+            _, stdout, _ = client.exec_command(command, get_pty=not detach)
+
+            if detach:
+                return stdout.channel.recv_exit_status()
 
             for line in stdout:
                 emit(f'[{host}] {line}', end='')
 
             return stdout.channel.recv_exit_status()
+
+    def update_status(self, host: str) -> tuple[str, str]:
+        """State of a detached update on a node: `done`, `failed`, `running`
+        or `none`, with the last line of its output.
+        """
+        command = (
+            f'if [ -f {UPDATE_STATUS_PATH} ]; then cat {UPDATE_STATUS_PATH};'
+            f' elif [ -f {UPDATE_LOG_PATH} ]; then echo running;'
+            ' else echo none; fi;'
+            f' tail -c 500 {UPDATE_LOG_PATH} 2>/dev/null | tr "\\r" "\\n" | tail -n 1'
+        )
+
+        with self.ssh_client(host=host, retry_timeout=30) as client:
+            _, stdout, _ = client.exec_command(command)
+            first, _, last = stdout.read().decode().partition('\n')
+
+        state = first.strip()
+
+        if state == '0':
+            state = 'done'
+        elif state.isdigit():
+            state = 'failed'
+
+        return state, last.strip()
 
     def cat_cloudinit_log(self) -> str:
         """Pull `cloud-init-output.log` from the master node using Fabric.
@@ -715,10 +761,16 @@ def policy(
 
 
 @app.command()
-def update():
+def update(
+    status: bool = typer.Option(
+        False, '--status',
+        help='Report the progress of the workers\' update instead of starting one.',
+    ),
+):
     """Pull the latest Docker image on every node of a running cluster and
     restart the Spark containers, without recreating the cluster. Restarts the
-    master first, then the workers. Running jobs are killed.
+    master first, then starts the workers' update in the background and
+    returns; check on it with `update --status`. Running jobs are killed.
     """
     cluster = Cluster.from_tfstate()
     failed = []
@@ -738,10 +790,16 @@ def update():
         logger.error('The master is not running. Is the cluster up?')
         raise typer.Exit(1)
 
-    def update_host(host: str) -> bool:
+    workers = read_worker_dns(STATE_PATH)
+
+    if status:
+        check_update(cluster, workers)
+        return
+
+    def update_host(host: str, detach: bool) -> bool:
         logger.info(f'Updating {host}...')
         try:
-            code = cluster.update_image(host)
+            code = cluster.update_image(host, detach=detach)
         except (OSError, paramiko.SSHException) as e:
             logger.error(f'Unable to reach {host}: {e!r}')
             code = 1
@@ -751,23 +809,56 @@ def update():
 
         return not code
 
-    # The master goes first so that workers re-register with a fresh master.
-    # The workers are then updated in parallel, since each one spends most of
-    # the time pulling the image.
-    if not update_host(cluster.master_dns):
-        failed.append(cluster.master_dns)
-
-    workers = read_worker_dns(STATE_PATH)
-
-    with ThreadPoolExecutor(max_workers=UPDATE_PARALLELISM) as pool:
-        for host, ok in zip(workers, pool.map(update_host, workers)):
-            if not ok:
-                failed.append(host)
-
-    if failed:
+    # The master goes first, and is waited on, so that workers re-register with
+    # a fresh master. The workers are then only started: each spends most of
+    # the time pulling the image, which needs nothing from this machine.
+    if not update_host(cluster.master_dns, detach=False):
         raise typer.Exit(1)
 
-    logger.info('Cluster updated 🚀')
+    with ThreadPoolExecutor(max_workers=UPDATE_PARALLELISM) as pool:
+        results = pool.map(lambda h: update_host(h, detach=True), workers)
+
+    failed = [h for h, ok in zip(workers, results) if not ok]
+
+    if failed:
+        logger.error(f'Unable to start the update on {len(failed)} workers.')
+        raise typer.Exit(1)
+
+    logger.info(
+        f'Master updated, update started on {len(workers)} workers 🚀 '
+        'Check on it with `update --status`.'
+    )
+
+
+def check_update(cluster: Cluster, workers: list[str]):
+    """Print the state of the workers' update, one line per worker. Exits 0
+    when every worker is done, 2 while any is still running, and 1 if any
+    failed or can't be reached.
+    """
+    def check(host: str) -> tuple[str, str]:
+        try:
+            return cluster.update_status(host)
+        except (OSError, paramiko.SSHException) as e:
+            return 'unreachable', repr(e)
+
+    with ThreadPoolExecutor(max_workers=UPDATE_PARALLELISM) as pool:
+        results = list(pool.map(check, workers))
+
+    for host, (state, last) in zip(workers, results):
+        typer.echo(f'{host} {state}' + (f': {last}' if state != 'done' and last else ''))
+
+    states = [state for state, _ in results]
+    typer.echo(
+        f'{states.count("done")}/{len(workers)} done, '
+        f'{states.count("running")} running, '
+        f'{sum(s not in ("done", "running") for s in states)} other'
+    )
+
+    if any(s not in ('done', 'running') for s in states):
+        raise typer.Exit(1)
+
+    if 'running' in states:
+        raise typer.Exit(2)
 
 
 @app.command(name='list')
