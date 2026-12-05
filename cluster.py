@@ -26,9 +26,6 @@ CLOUDINIT_LOG_PATH = '/var/log/cloud-init-output.log'
 JOBS_DIR = '/home/ubuntu/jobs'
 UPDATE_LOG_PATH = '/tmp/spark-update.log'
 UPDATE_STATUS_PATH = '/tmp/spark-update.status'
-# Triggering and checking an update are short SSH calls, so a few threads
-# cover any cluster size.
-UPDATE_PARALLELISM = 16
 JOB_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
 
 
@@ -773,7 +770,6 @@ def update(
     returns; check on it with `update --status`. Running jobs are killed.
     """
     cluster = Cluster.from_tfstate()
-    failed = []
 
     # The state outlives the master (eg, after an idle shutdown), so check it
     # is running instead of waiting on SSH to time out.
@@ -810,15 +806,12 @@ def update(
         return not code
 
     # The master goes first, and is waited on, so that workers re-register with
-    # a fresh master. The workers are then only started: each spends most of
-    # the time pulling the image, which needs nothing from this machine.
+    # a fresh master. The workers are then only started, one after another:
+    # each starts in about a second and then pulls the image on its own.
     if not update_host(cluster.master_dns, detach=False):
         raise typer.Exit(1)
 
-    with ThreadPoolExecutor(max_workers=UPDATE_PARALLELISM) as pool:
-        results = pool.map(lambda h: update_host(h, detach=True), workers)
-
-    failed = [h for h, ok in zip(workers, results) if not ok]
+    failed = [h for h in workers if not update_host(h, detach=True)]
 
     if failed:
         logger.error(f'Unable to start the update on {len(failed)} workers.')
@@ -841,8 +834,7 @@ def check_update(cluster: Cluster, workers: list[str]):
         except (OSError, paramiko.SSHException) as e:
             return 'unreachable', repr(e)
 
-    with ThreadPoolExecutor(max_workers=UPDATE_PARALLELISM) as pool:
-        results = list(pool.map(check, workers))
+    results = [check(h) for h in workers]
 
     for host, (state, last) in zip(workers, results):
         typer.echo(f'{host} {state}' + (f': {last}' if state != 'done' and last else ''))
