@@ -11,7 +11,7 @@ import webbrowser
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from typing import Optional, Iterator, TextIO
+from typing import Callable, Optional, Iterator, TextIO
 from pathlib import Path
 from dataclasses import dataclass
 from loguru import logger
@@ -24,6 +24,18 @@ STATE_PATH = ROOT_DIR / 'terraform.tfstate'
 DEFAULT_REGION = 'us-east-1'
 CLOUDINIT_LOG_PATH = '/var/log/cloud-init-output.log'
 JOBS_DIR = '/home/ubuntu/jobs'
+UPDATE_LOG_PATH = '/tmp/spark-update.log'
+UPDATE_STATUS_PATH = '/tmp/spark-update.status'
+UPDATE_POLL_INTERVAL = 10
+# The container may already be gone (eg, after an interrupted update), and
+# `--rm` removal is asynchronous, so tolerate both. Pruning all unused images
+# drops the cached one without needing the container.
+UPDATE_COMMAND = (
+    'sudo docker stop spark >/dev/null 2>&1;'
+    ' sudo docker rm -f spark >/dev/null 2>&1;'
+    ' sudo docker image prune -a -f'
+    ' && sudo sh /var/lib/cloud/scripts/per-boot/start-spark.sh'
+)
 JOB_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
 
 
@@ -203,23 +215,42 @@ class Cluster:
         The cached image is removed so that `docker run` in the per-boot script
         pulls the current one. Returns the exit status.
         """
-        # The container may already be gone (eg, after an interrupted update),
-        # and `--rm` removal is asynchronous, so tolerate both. Pruning all
-        # unused images drops the cached one without needing the container.
-        command = (
-            'sudo docker stop spark >/dev/null 2>&1;'
-            ' sudo docker rm -f spark >/dev/null 2>&1;'
-            ' sudo docker image prune -a -f'
-            ' && sudo sh /var/lib/cloud/scripts/per-boot/start-spark.sh'
-        )
-
         with self.ssh_client(host=host, retry_timeout=120) as client:
-            _, stdout, _ = client.exec_command(command, get_pty=True)
+            _, stdout, _ = client.exec_command(UPDATE_COMMAND, get_pty=True)
 
             for line in stdout:
                 emit(f'[{host}] {line}', end='')
 
             return stdout.channel.recv_exit_status()
+
+    def start_update(self, host: str) -> int:
+        """Like `update_image`, but run in the background on the node:
+        returns once it has started. Its output is left in `UPDATE_LOG_PATH`
+        and its exit status in `UPDATE_STATUS_PATH`, for `update_status`.
+        """
+        # `setsid` keeps it alive after the SSH session closes. The status file
+        # is removed first so that a leftover one from a previous update isn't
+        # read as this one's result.
+        script = shlex.quote(f'({UPDATE_COMMAND}); echo $? > {UPDATE_STATUS_PATH}')
+        command = (
+            f'rm -f {UPDATE_STATUS_PATH};'
+            f' setsid sh -c {script} >{UPDATE_LOG_PATH} 2>&1 </dev/null &'
+        )
+
+        with self.ssh_client(host=host, retry_timeout=120) as client:
+            _, stdout, _ = client.exec_command(command)
+            return stdout.channel.recv_exit_status()
+
+    def update_status(self, host: str) -> Optional[int]:
+        """Exit status of the update started by `start_update`, or `None` if
+        it is still running.
+        """
+        with self.ssh_client(host=host, retry_timeout=30) as client:
+            out = stdout.read().decode().strip()
+            if stdout.channel.recv_exit_status():
+                return 1
+
+            return int(out) if out else None
 
     def cat_cloudinit_log(self) -> str:
         """Pull `cloud-init-output.log` from the master node using Fabric.
@@ -717,10 +748,10 @@ def policy(
 def update():
     """Pull the latest Docker image on every node of a running cluster and
     restart the Spark containers, without recreating the cluster. Restarts the
-    master first, then the workers. Running jobs are killed.
+    master first, then starts the workers' update in the background and polls
+    them until they are all done. Running jobs are killed.
     """
     cluster = Cluster.from_tfstate()
-    failed = []
 
     # The state outlives the master (eg, after an idle shutdown), so check it
     # is running instead of waiting on SSH to time out.
@@ -737,17 +768,56 @@ def update():
         logger.error('The master is not running. Is the cluster up?')
         raise typer.Exit(1)
 
-    for host in [cluster.master_dns, *read_worker_dns(STATE_PATH)]:
+    def update_host(host: str, update: Callable[[str], int]) -> bool:
         logger.info(f'Updating {host}...')
         try:
-            code = cluster.update_image(host)
+            code = update(host)
         except (OSError, paramiko.SSHException) as e:
             logger.error(f'Unable to reach {host}: {e!r}')
             code = 1
 
         if code:
             logger.error(f'Update failed on {host}.')
-            failed.append(host)
+
+        return not code
+
+    # The master goes first, and is waited on, so that workers re-register with
+    # a fresh master. The workers are then only started, one after another:
+    # each starts in about a second and then pulls the image on its own.
+    if not update_host(cluster.master_dns, cluster.update_image):
+        raise typer.Exit(1)
+
+    pending, failed = [], []
+
+    for host in read_worker_dns(STATE_PATH):
+        started = update_host(host, cluster.start_update)
+        (pending if started else failed).append(host)
+
+    while pending:
+        time.sleep(UPDATE_POLL_INTERVAL)
+
+        for host in pending[:]:
+            try:
+                code = cluster.update_status(host)
+            except (OSError, paramiko.SSHException) as e:
+                # The update doesn't restart the node, so it is gone (eg, a
+                # reclaimed spot worker).
+                logger.error(f'Unable to reach {host}: {e!r}')
+                code = 1
+
+            if code is None:
+                continue
+
+            pending.remove(host)
+
+            if code:
+                logger.error(f'Update failed on {host}, see {UPDATE_LOG_PATH}.')
+                failed.append(host)
+            else:
+                logger.info(f'Updated {host}.')
+
+        if pending:
+            logger.info(f'Waiting on {len(pending)} workers...')
 
     if failed:
         raise typer.Exit(1)
