@@ -26,6 +26,8 @@ CLOUDINIT_LOG_PATH = '/var/log/cloud-init-output.log'
 JOBS_DIR = '/home/ubuntu/jobs'
 UPDATE_LOG_PATH = '/tmp/spark-update.log'
 UPDATE_STATUS_PATH = '/tmp/spark-update.status'
+UPDATE_POLL_INTERVAL = 10
+UPDATE_UNREACHABLE_LIMIT = 3
 JOB_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
 
 
@@ -758,16 +760,11 @@ def policy(
 
 
 @app.command()
-def update(
-    status: bool = typer.Option(
-        False, '--status',
-        help='Report the progress of the workers\' update instead of starting one.',
-    ),
-):
+def update():
     """Pull the latest Docker image on every node of a running cluster and
     restart the Spark containers, without recreating the cluster. Restarts the
-    master first, then starts the workers' update in the background and
-    returns; check on it with `update --status`. Running jobs are killed.
+    master first, then starts the workers' update in the background and polls
+    them until they are all done. Running jobs are killed.
     """
     cluster = Cluster.from_tfstate()
 
@@ -785,12 +782,6 @@ def update(
     if not running:
         logger.error('The master is not running. Is the cluster up?')
         raise typer.Exit(1)
-
-    workers = read_worker_dns(STATE_PATH)
-
-    if status:
-        check_update(cluster, workers)
-        return
 
     def update_host(host: str, detach: bool) -> bool:
         logger.info(f'Updating {host}...')
@@ -811,46 +802,59 @@ def update(
     if not update_host(cluster.master_dns, detach=False):
         raise typer.Exit(1)
 
-    failed = [h for h in workers if not update_host(h, detach=True)]
+    workers = read_worker_dns(STATE_PATH)
+    failed = []
+    pending = []
+
+    for host in workers:
+        if update_host(host, detach=True):
+            pending.append(host)
+        else:
+            failed.append(host)
+
+    unreachable = dict.fromkeys(pending, 0)
+
+    while pending:
+        time.sleep(UPDATE_POLL_INTERVAL)
+
+        for host in list(pending):
+            try:
+                state, last = cluster.update_status(host)
+            except (OSError, paramiko.SSHException) as e:
+                # A worker can be briefly unreachable while it restarts, but
+                # not for good unless it is gone (eg, a reclaimed spot node).
+                unreachable[host] += 1
+
+                if unreachable[host] >= UPDATE_UNREACHABLE_LIMIT:
+                    logger.error(f'Unable to reach {host}: {e!r}')
+                    pending.remove(host)
+                    failed.append(host)
+
+                continue
+
+            unreachable[host] = 0
+
+            if state == 'done':
+                logger.info(f'Updated {host}.')
+            elif state == 'failed':
+                logger.error(f'Update failed on {host}: {last}')
+                failed.append(host)
+            else:
+                continue
+
+            pending.remove(host)
+
+        if pending:
+            logger.info(
+                f'{len(workers) - len(pending)}/{len(workers)} workers done, '
+                f'waiting on {len(pending)}...'
+            )
 
     if failed:
-        logger.error(f'Unable to start the update on {len(failed)} workers.')
+        logger.error(f'Update failed on {len(failed)} workers.')
         raise typer.Exit(1)
 
-    logger.info(
-        f'Master updated, update started on {len(workers)} workers 🚀 '
-        'Check on it with `update --status`.'
-    )
-
-
-def check_update(cluster: Cluster, workers: list[str]):
-    """Print the state of the workers' update, one line per worker. Exits 0
-    when every worker is done, 2 while any is still running, and 1 if any
-    failed or can't be reached.
-    """
-    def check(host: str) -> tuple[str, str]:
-        try:
-            return cluster.update_status(host)
-        except (OSError, paramiko.SSHException) as e:
-            return 'unreachable', repr(e)
-
-    results = [check(h) for h in workers]
-
-    for host, (state, last) in zip(workers, results):
-        typer.echo(f'{host} {state}' + (f': {last}' if state != 'done' and last else ''))
-
-    states = [state for state, _ in results]
-    typer.echo(
-        f'{states.count("done")}/{len(workers)} done, '
-        f'{states.count("running")} running, '
-        f'{sum(s not in ("done", "running") for s in states)} other'
-    )
-
-    if any(s not in ('done', 'running') for s in states):
-        raise typer.Exit(1)
-
-    if 'running' in states:
-        raise typer.Exit(2)
+    logger.info('Cluster updated 🚀')
 
 
 @app.command(name='list')
