@@ -228,13 +228,13 @@ class Cluster:
         returns once it has started. Its output is left in `UPDATE_LOG_PATH`
         and its exit status in `UPDATE_STATUS_PATH`, for `update_status`.
         """
-        # `setsid` and `nohup` keep it alive after the SSH session closes. The
-        # status file is removed first so that a leftover one from a previous
-        # update isn't read as this one's result.
+        # `setsid` keeps it alive after the SSH session closes. The status file
+        # is removed first so that a leftover one from a previous update isn't
+        # read as this one's result.
         script = shlex.quote(f'({UPDATE_COMMAND}); echo $? > {UPDATE_STATUS_PATH}')
         command = (
             f'rm -f {UPDATE_STATUS_PATH};'
-            f' setsid nohup sh -c {script} >{UPDATE_LOG_PATH} 2>&1 </dev/null &'
+            f' setsid sh -c {script} >{UPDATE_LOG_PATH} 2>&1 </dev/null &'
         )
 
         with self.ssh_client(host=host, retry_timeout=120) as client:
