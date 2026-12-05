@@ -11,7 +11,7 @@ import webbrowser
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from typing import Optional, Iterator, TextIO
+from typing import Callable, Optional, Iterator, TextIO
 from pathlib import Path
 from dataclasses import dataclass
 from loguru import logger
@@ -27,7 +27,15 @@ JOBS_DIR = '/home/ubuntu/jobs'
 UPDATE_LOG_PATH = '/tmp/spark-update.log'
 UPDATE_STATUS_PATH = '/tmp/spark-update.status'
 UPDATE_POLL_INTERVAL = 10
-UPDATE_UNREACHABLE_LIMIT = 3
+# The container may already be gone (eg, after an interrupted update), and
+# `--rm` removal is asynchronous, so tolerate both. Pruning all unused images
+# drops the cached one without needing the container.
+UPDATE_COMMAND = (
+    'sudo docker stop spark >/dev/null 2>&1;'
+    ' sudo docker rm -f spark >/dev/null 2>&1;'
+    ' sudo docker image prune -a -f'
+    ' && sudo sh /var/lib/cloud/scripts/per-boot/start-spark.sh'
+)
 JOB_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
 
 
@@ -202,70 +210,46 @@ class Cluster:
                 logger.info(f'SSH not ready ({e}), retrying...')
                 time.sleep(retry_interval)
 
-    def update_image(self, host: str, detach: bool = False) -> int:
+    def update_image(self, host: str) -> int:
         """Re-pull the Docker image on a node and restart the Spark container.
         The cached image is removed so that `docker run` in the per-boot script
         pulls the current one. Returns the exit status.
-
-        With `detach`, the update is started in the background on the node and
-        this returns as soon as it has started, with its output and exit status
-        left in `UPDATE_LOG_PATH` and `UPDATE_STATUS_PATH` for `update_status`.
         """
-        # The container may already be gone (eg, after an interrupted update),
-        # and `--rm` removal is asynchronous, so tolerate both. Pruning all
-        # unused images drops the cached one without needing the container.
-        command = (
-            'sudo docker stop spark >/dev/null 2>&1;'
-            ' sudo docker rm -f spark >/dev/null 2>&1;'
-            ' sudo docker image prune -a -f'
-            ' && sudo sh /var/lib/cloud/scripts/per-boot/start-spark.sh'
-        )
-
-        if detach:
-            # `setsid` and `nohup` keep the update alive after the SSH session
-            # closes. The status file is removed first so that a leftover one
-            # from a previous update isn't read as this one's result.
-            script = shlex.quote(f'({command}); echo $? > {UPDATE_STATUS_PATH}')
-            command = (
-                f'rm -f {UPDATE_STATUS_PATH};'
-                f' setsid nohup sh -c {script}'
-                f' >{UPDATE_LOG_PATH} 2>&1 </dev/null &'
-            )
-
         with self.ssh_client(host=host, retry_timeout=120) as client:
-            _, stdout, _ = client.exec_command(command, get_pty=not detach)
-
-            if detach:
-                return stdout.channel.recv_exit_status()
+            _, stdout, _ = client.exec_command(UPDATE_COMMAND, get_pty=True)
 
             for line in stdout:
                 emit(f'[{host}] {line}', end='')
 
             return stdout.channel.recv_exit_status()
 
-    def update_status(self, host: str) -> tuple[str, str]:
-        """State of a detached update on a node: `done`, `failed`, `running`
-        or `none`, with the last line of its output.
+    def start_update(self, host: str) -> int:
+        """Like `update_image`, but run in the background on the node:
+        returns once it has started. Its output is left in `UPDATE_LOG_PATH`
+        and its exit status in `UPDATE_STATUS_PATH`, for `update_status`.
         """
+        # `setsid` and `nohup` keep it alive after the SSH session closes. The
+        # status file is removed first so that a leftover one from a previous
+        # update isn't read as this one's result.
+        script = shlex.quote(f'({UPDATE_COMMAND}); echo $? > {UPDATE_STATUS_PATH}')
         command = (
-            f'if [ -f {UPDATE_STATUS_PATH} ]; then cat {UPDATE_STATUS_PATH};'
-            f' elif [ -f {UPDATE_LOG_PATH} ]; then echo running;'
-            ' else echo none; fi;'
-            f' tail -c 500 {UPDATE_LOG_PATH} 2>/dev/null | tr "\\r" "\\n" | tail -n 1'
+            f'rm -f {UPDATE_STATUS_PATH};'
+            f' setsid nohup sh -c {script} >{UPDATE_LOG_PATH} 2>&1 </dev/null &'
         )
 
-        with self.ssh_client(host=host, retry_timeout=30) as client:
+        with self.ssh_client(host=host, retry_timeout=120) as client:
             _, stdout, _ = client.exec_command(command)
-            first, _, last = stdout.read().decode().partition('\n')
+            return stdout.channel.recv_exit_status()
 
-        state = first.strip()
+    def update_status(self, host: str) -> Optional[int]:
+        """Exit status of the update started by `start_update`, or `None` if
+        it is still running.
+        """
+        with self.ssh_client(host=host, retry_timeout=30) as client:
+            _, stdout, _ = client.exec_command(f'cat {UPDATE_STATUS_PATH}')
+            out = stdout.read().decode().strip()
 
-        if state == '0':
-            state = 'done'
-        elif state.isdigit():
-            state = 'failed'
-
-        return state, last.strip()
+        return int(out) if out else None
 
     def cat_cloudinit_log(self) -> str:
         """Pull `cloud-init-output.log` from the master node using Fabric.
@@ -783,10 +767,10 @@ def update():
         logger.error('The master is not running. Is the cluster up?')
         raise typer.Exit(1)
 
-    def update_host(host: str, detach: bool) -> bool:
+    def update_host(host: str, update: Callable[[str], int]) -> bool:
         logger.info(f'Updating {host}...')
         try:
-            code = cluster.update_image(host, detach=detach)
+            code = update(host)
         except (OSError, paramiko.SSHException) as e:
             logger.error(f'Unable to reach {host}: {e!r}')
             code = 1
@@ -799,59 +783,42 @@ def update():
     # The master goes first, and is waited on, so that workers re-register with
     # a fresh master. The workers are then only started, one after another:
     # each starts in about a second and then pulls the image on its own.
-    if not update_host(cluster.master_dns, detach=False):
+    if not update_host(cluster.master_dns, cluster.update_image):
         raise typer.Exit(1)
 
-    workers = read_worker_dns(STATE_PATH)
-    failed = []
-    pending = []
+    pending, failed = [], []
 
-    for host in workers:
-        if update_host(host, detach=True):
-            pending.append(host)
-        else:
-            failed.append(host)
-
-    unreachable = dict.fromkeys(pending, 0)
+    for host in read_worker_dns(STATE_PATH):
+        started = update_host(host, cluster.start_update)
+        (pending if started else failed).append(host)
 
     while pending:
         time.sleep(UPDATE_POLL_INTERVAL)
 
-        for host in list(pending):
+        for host in pending[:]:
             try:
-                state, last = cluster.update_status(host)
+                code = cluster.update_status(host)
             except (OSError, paramiko.SSHException) as e:
-                # A worker can be briefly unreachable while it restarts, but
-                # not for good unless it is gone (eg, a reclaimed spot node).
-                unreachable[host] += 1
+                # The update doesn't restart the node, so it is gone (eg, a
+                # reclaimed spot worker).
+                logger.error(f'Unable to reach {host}: {e!r}')
+                code = 1
 
-                if unreachable[host] >= UPDATE_UNREACHABLE_LIMIT:
-                    logger.error(f'Unable to reach {host}: {e!r}')
-                    pending.remove(host)
-                    failed.append(host)
-
-                continue
-
-            unreachable[host] = 0
-
-            if state == 'done':
-                logger.info(f'Updated {host}.')
-            elif state == 'failed':
-                logger.error(f'Update failed on {host}: {last}')
-                failed.append(host)
-            else:
+            if code is None:
                 continue
 
             pending.remove(host)
 
+            if code:
+                logger.error(f'Update failed on {host}, see {UPDATE_LOG_PATH}.')
+                failed.append(host)
+            else:
+                logger.info(f'Updated {host}.')
+
         if pending:
-            logger.info(
-                f'{len(workers) - len(pending)}/{len(workers)} workers done, '
-                f'waiting on {len(pending)}...'
-            )
+            logger.info(f'Waiting on {len(pending)} workers...')
 
     if failed:
-        logger.error(f'Update failed on {len(failed)} workers.')
         raise typer.Exit(1)
 
     logger.info('Cluster updated 🚀')

@@ -80,7 +80,7 @@ All output (Terraform, the cloud-init log, and the command) is also saved to `lo
 
 Pull the latest Docker image on every node of a running cluster and restart the Spark containers, without recreating the cluster. The master is updated first, and waited on, with its output streamed. The update is then started in the background on each worker, and the command polls the workers every 10 seconds, reporting each as it finishes, until all are done. The SSH sessions don't stay open during the image pull. Running jobs are killed.
 
-On each node, the cached image is removed and the Spark container is restarted via the per-boot script, so `docker run` pulls the current image. A worker's output and exit status are kept in `/tmp/spark-update.log` and `/tmp/spark-update.status` on that worker. The exit code is non-zero if the update fails on any node, or a worker can't be reached for three polls in a row (eg, a spot worker that was reclaimed). Nodes that are no longer running (eg, workers terminated by `run --drain`) are skipped.
+On each node, the cached image is removed and the Spark container is restarted via the per-boot script, so `docker run` pulls the current image. A worker's output and exit status are kept in `/tmp/spark-update.log` and `/tmp/spark-update.status` on that worker. The exit code is non-zero if the update fails on any node, or a worker can't be reached (eg, a spot worker that was reclaimed). Nodes that are no longer running (eg, workers terminated by `run --drain`) are skipped.
 
 ### `./cluster.sh attach [job]`
 
