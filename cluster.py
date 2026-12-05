@@ -246,10 +246,11 @@ class Cluster:
         it is still running.
         """
         with self.ssh_client(host=host, retry_timeout=30) as client:
-            _, stdout, _ = client.exec_command(f'cat {UPDATE_STATUS_PATH}')
             out = stdout.read().decode().strip()
+            if stdout.channel.recv_exit_status():
+                return 1
 
-        return int(out) if out else None
+            return int(out) if out else None
 
     def cat_cloudinit_log(self) -> str:
         """Pull `cloud-init-output.log` from the master node using Fabric.
