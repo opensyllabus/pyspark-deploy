@@ -6,6 +6,7 @@ import requests
 import paramiko
 import re
 import shlex
+import tempfile
 import time
 import webbrowser
 
@@ -356,6 +357,18 @@ def read_master_dns():
 app = typer.Typer()
 
 
+def var_file_args(profile: Optional[str] = None) -> list:
+    """The `terraform` arguments for the default and (optionally) profile
+    variable files.
+    """
+    args = ['-var-file', CONFIG_DIR / 'default.tfvars']
+
+    if profile is not None:
+        args += ['-var-file', CONFIG_DIR / 'profiles' / f'{profile}.tfvars']
+
+    return args
+
+
 def terraform(
     action: str,
     profile: Optional[str] = None,
@@ -366,15 +379,7 @@ def terraform(
     (optionally) profile variable files. If `log` is given, the output is also
     written to it. Returns the exit code.
     """
-    cmd = [
-        'terraform', action,
-        '-var-file', CONFIG_DIR / 'default.tfvars',
-    ]
-
-    if profile is not None:
-        cmd += [
-            '-var-file', CONFIG_DIR / 'profiles' / f'{profile}.tfvars'
-        ]
+    cmd = ['terraform', action, *var_file_args(profile)]
 
     if auto_approve:
         cmd.append('-auto-approve')
@@ -711,6 +716,106 @@ def policy(
     else:
         logger.error('Policy must be `keep` or `drain`.')
         raise typer.Exit(1)
+
+
+# What `scale` may change: the workers and the spot group's launch template
+# and size. Anything else in the plan (eg, the master) means that the cluster
+# isn't what the profile expects, so `scale` refuses to apply it.
+SCALE_ADDRESSES = {
+    'aws_instance.workers': {'create', 'delete'},
+    'aws_launch_template.spot_workers': {'create', 'delete'},
+    'aws_autoscaling_group.spot_workers': {'create', 'update', 'delete'},
+}
+
+
+def plan_changes(plan: dict) -> list[tuple[str, list[str]]]:
+    """The (address, actions) of every resource that a `terraform show -json`
+    plan would change.
+    """
+    return [
+        (change['address'], change['change']['actions'])
+        for change in plan.get('resource_changes', [])
+        if change['change']['actions'] not in (['no-op'], ['read'])
+    ]
+
+
+def scale_allowed(address: str, actions: list[str]) -> bool:
+    """Whether `scale` may apply `actions` to the resource at `address`."""
+    allowed = SCALE_ADDRESSES.get(address.split('[')[0])
+    return allowed is not None and len(actions) == 1 and actions[0] in allowed
+
+
+@app.command()
+def scale(
+    profile: Optional[str] = typer.Argument(
+        None,
+        help='Cluster profile, as in `create`. Edit its worker counts, or '
+             'pass a differently-sized copy, to scale up or down.',
+    ),
+    yes: bool = typer.Option(
+        False,
+        '--yes', '-y',
+        help="Don't ask for confirmation.",
+    ),
+):
+    """Resize the workers of the running cluster to match a profile, without
+    touching the master or a running job. Spark hands new workers to the
+    running job, so scaling up speeds it up. Scaling down terminates workers,
+    which kills the executors on them: their tasks are rerun elsewhere.
+
+    The change is planned first and only applied if it just adds or removes
+    workers; if it would change anything else, nothing is applied.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        plan_path = Path(tmp) / 'scale.tfplan'
+
+        plan_cmd = [
+            'terraform', 'plan', '-input=false', '-out', plan_path,
+            *var_file_args(profile),
+        ]
+        if subprocess.run(plan_cmd).returncode != 0:
+            logger.error('`terraform plan` failed.')
+            raise typer.Exit(1)
+
+        shown = subprocess.run(
+            ['terraform', 'show', '-json', plan_path],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        changes = plan_changes(json.loads(shown.stdout))
+
+        if not changes:
+            logger.info('The cluster already matches the profile.')
+            return
+
+        unexpected = [
+            f'{address} ({"+".join(actions)})'
+            for address, actions in changes
+            if not scale_allowed(address, actions)
+        ]
+        if unexpected:
+            logger.error(
+                'Refusing to scale: the plan changes more than the workers '
+                '(is the cluster up, and was it created from the same '
+                'configuration?): ' + ', '.join(unexpected)
+            )
+            raise typer.Exit(1)
+
+        for address, actions in changes:
+            logger.info(f'{"+".join(actions):>8}  {address}')
+
+        if not yes:
+            typer.confirm('Apply?', abort=True)
+
+        if subprocess.run(['terraform', 'apply', plan_path]).returncode != 0:
+            logger.error('`terraform apply` failed.')
+            raise typer.Exit(1)
+
+    logger.info(
+        'Scaled. New workers take a few minutes to join the running job: '
+        'watch with `stats`.'
+    )
 
 
 @app.command()
