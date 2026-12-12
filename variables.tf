@@ -21,9 +21,9 @@ variable "aws_subnet_id" {
   type = string
 }
 
-# Deep Learning Base AMI (Ubuntu 18.04) Version 34.1
+# Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 22.04) 20261204.
 variable "aws_ami" {
-  default = "ami-04eb5b2f5ef92e8b8"
+  default = "ami-00aaf3176b93e9f42"
 }
 
 variable "public_key_path" {
