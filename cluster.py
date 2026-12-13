@@ -246,6 +246,10 @@ class Cluster:
         it is still running.
         """
         with self.ssh_client(host=host, retry_timeout=30) as client:
+            # The status file doesn't exist until the update finishes.
+            _, stdout, _ = client.exec_command(
+                f'cat {UPDATE_STATUS_PATH} 2>/dev/null || true'
+            )
             out = stdout.read().decode().strip()
             if stdout.channel.recv_exit_status():
                 return 1
