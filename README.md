@@ -90,6 +90,12 @@ Reattach to a job started by `run`, streaming its output from the beginning unti
 
 Show or change what happens to the workers when the running job finishes: `keep` leaves them up, `drain` terminates them (the master stays up). It can be changed any number of times while the job runs, but has no effect once the job is done.
 
+### `./cluster.sh scale [<profile>] [--yes]`
+
+Resize the workers of the running cluster to match a profile, without touching the master or a running job. Edit the profile's `on_demand_worker_count` or `spot_worker_count` (or pass a differently-sized copy of it), then run `scale` with the profile name. Spark hands new workers to the running job, so scaling up speeds it up.
+
+The change is planned first, and only applied if it just adds or removes workers (with confirmation, unless `--yes`). If the plan would change anything else, such as the master, nothing is applied. Scaling down terminates workers, which kills the executors on them; their tasks are rerun elsewhere. Spot workers come and go with the Auto Scaling group, so scaling them down doesn't choose which ones are removed.
+
 ### `./cluster.sh destroy`
  
 Destroy the cluster. This deletes the spot workers' Auto Scaling group (so they aren't relaunched) and tells AWS to terminate the instances, but doesn't wait for them to finish terminating (which `terraform destroy` would), so a new cluster can be created right away. The security group and master network interface can't be deleted until the instances are gone, so they're left behind (they're free, and tagged `Project=pyspark-deploy`) and the Terraform state is moved to `terraform.tfstate.destroyed`.
