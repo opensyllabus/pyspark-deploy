@@ -249,7 +249,7 @@ class Cluster:
             # A missing status file means it's still running, so don't let
             # `cat` failing turn that into an error.
             _, stdout, _ = client.exec_command(
-                f'cat {UPDATE_STATUS_PATH} 2>/dev/null || true'
+                f'if [ -e {UPDATE_STATUS_PATH} ] || [ -L {UPDATE_STATUS_PATH} ]; then cat {UPDATE_STATUS_PATH}; fi'
             )
             out = stdout.read().decode().strip()
             if stdout.channel.recv_exit_status():
